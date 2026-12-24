@@ -13,7 +13,7 @@ if (!process.env.INTERNAL_SERVICE_TOKEN) {
   process.exit(1);
 }
 
-// "daily" (hosted, the default) or "livekit" (self-hosted, free, no recording)
+// "daily" (hosted, the default) or "livekit" (self-hosted and free; records audio through Egress)
 const videoProviderName = (process.env.MEETING_PROVIDER || "daily").toLowerCase();
 
 function buildVideoProvider(): VideoRoomProvider {
