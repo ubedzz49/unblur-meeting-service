@@ -38,12 +38,29 @@ describe("liveKitConfigFromEnv", () => {
 });
 
 describe("LiveKitVideoProvider", () => {
-  it("creates the room and returns a provider-tagged join URL", async () => {
-    const { lk, rooms } = provider();
-    const result = await lk.createRoom({ name: "resolution-abc", expiresAt: new Date() });
+  it("creates the room and returns a provider-tagged join URL with a guest token", async () => {
+    const { lk, rooms } = provider(Math.floor(Date.now() / 1000));
+    const result = await lk.createRoom({ name: "resolution-abc", expiresAt: new Date(Date.now() + 3600_000) });
 
     expect(rooms.createRoom).toHaveBeenCalledWith(expect.objectContaining({ name: "resolution-abc" }));
-    expect(result).toEqual({ providerRoomId: "resolution-abc", joinUrl: "/livekit?provider=livekit&room=resolution-abc" });
+    expect(result.providerRoomId).toBe("resolution-abc");
+    expect(result.joinUrl.startsWith("/livekit?provider=livekit&room=resolution-abc&token=")).toBe(true);
+    const claims = await new TokenVerifier(CONFIG.apiKey, CONFIG.apiSecret).verify(
+      new URL(result.joinUrl, "http://x").searchParams.get("token")!,
+    );
+    expect(claims.sub).toMatch(/^guest-/);
+    expect(claims.video).toMatchObject({ roomJoin: true, room: "resolution-abc" });
+  });
+
+  it("replaces the guest token when minting a per-user link", async () => {
+    const { lk } = provider(Math.floor(Date.now() / 1000));
+    const expiresAt = new Date(Date.now() + 3600_000);
+    const { joinUrl } = await lk.createRoom({ name: "resolution-abc", expiresAt });
+    const url = await lk.mintJoinToken("resolution-abc", joinUrl, "user-1", expiresAt);
+
+    const tokens = new URL(url, "http://x").searchParams.getAll("token");
+    expect(tokens).toHaveLength(1);
+    expect((await new TokenVerifier(CONFIG.apiKey, CONFIG.apiSecret).verify(tokens[0])).sub).toBe("user-1");
   });
 
   it("mints a token for that user and room only, and keeps a relative URL relative", async () => {
