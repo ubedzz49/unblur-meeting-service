@@ -29,7 +29,20 @@ export interface VideoRoomProvider {
 
 const DAILY_API_BASE = "https://api.daily.co/v1";
 
+// "cloud" records every session (needs a paid Daily plan). "off" skips recording entirely,
+// which is the only thing Daily's free plan accepts -- creating a room with enable_recording
+// set on a free account 400s, which would fail every accept.
+export type RecordingMode = "cloud" | "off";
+
+export function recordingModeFromEnv(env: NodeJS.ProcessEnv = process.env): RecordingMode {
+  const raw = (env.DAILY_RECORDING_MODE || "cloud").toLowerCase();
+  if (raw === "cloud" || raw === "off") return raw;
+  throw new Error(`DAILY_RECORDING_MODE must be "cloud" or "off", got "${raw}"`);
+}
+
 export class DailyVideoProvider implements VideoRoomProvider {
+  constructor(private readonly recordingMode: RecordingMode = recordingModeFromEnv()) {}
+
   async createRoom(input: CreateRoomInput): Promise<CreateRoomResult> {
     const apiKey = process.env.DAILY_API_KEY;
     if (!apiKey) {
@@ -60,7 +73,7 @@ export class DailyVideoProvider implements VideoRoomProvider {
           // Version 5: every resolution session is recorded automatically (cloud recording,
           // no manual start/stop) -- Recording Service's retention sweep deletes the recording
           // 15 minutes after the session ends, it's never kept longer than that
-          enable_recording: "cloud",
+          ...(this.recordingMode === "cloud" ? { enable_recording: "cloud" } : {}),
           // Version 6: Daily's own transcription, stored alongside the recording -- AI Notes
           // Service reads this via GET /transcript instead of doing speech-to-text itself.
           // Same 15-minute retention/deletion window as the recording is not enforced here
@@ -159,6 +172,9 @@ export class DailyVideoProvider implements VideoRoomProvider {
   }
 
   async startRecording(providerRoomId: string): Promise<void> {
+    // nothing to start when recording is off for this deployment
+    if (this.recordingMode === "off") return;
+
     const apiKey = process.env.DAILY_API_KEY;
     if (!apiKey) {
       throw new Error("DAILY_API_KEY is not set");
