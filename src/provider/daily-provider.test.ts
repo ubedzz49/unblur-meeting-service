@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DailyVideoProvider } from "./daily-provider.js";
+import { DailyVideoProvider, recordingModeFromEnv } from "./daily-provider.js";
 
 // regression: createRoom used to return Daily's own `id` field as providerRoomId, but Daily's
 // DELETE /v1/rooms/:name endpoint takes the room's *name*, not that id -- every real endRoom()
@@ -206,5 +206,57 @@ describe("DailyVideoProvider", () => {
 
     const provider = new DailyVideoProvider();
     await expect(provider.startRecording("gone-room")).rejects.toThrow(/daily start recording failed: 404/);
+  });
+});
+
+describe("DailyVideoProvider recording mode", () => {
+  const originalFetch = global.fetch;
+  const originalKey = process.env.DAILY_API_KEY;
+
+  beforeEach(() => {
+    process.env.DAILY_API_KEY = "test-key";
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    process.env.DAILY_API_KEY = originalKey;
+  });
+
+  it("defaults to cloud and accepts off, case-insensitively", () => {
+    expect(recordingModeFromEnv({})).toBe("cloud");
+    expect(recordingModeFromEnv({ DAILY_RECORDING_MODE: "OFF" })).toBe("off");
+  });
+
+  it("rejects an unknown recording mode", () => {
+    expect(() => recordingModeFromEnv({ DAILY_RECORDING_MODE: "local" })).toThrow('must be "cloud" or "off"');
+  });
+
+  it("leaves enable_recording out of the room when recording is off (Daily free plan)", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "x", url: "https://unblur.daily.co/r" }),
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    await new DailyVideoProvider("off").createRoom({ name: "r", expiresAt: new Date(Date.now() + 60000) });
+
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.properties).not.toHaveProperty("enable_recording");
+    // transcription storage is allowed on the free plan and stays on
+    expect(body.properties.enable_transcription_storage).toBe(true);
+  });
+
+  it("never calls Daily to start a recording when recording is off", async () => {
+    const fetchMock = vi.fn();
+    global.fetch = fetchMock as unknown as typeof fetch;
+    await new DailyVideoProvider("off").startRecording("r");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("still starts recordings in cloud mode", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, text: async () => "" });
+    global.fetch = fetchMock as unknown as typeof fetch;
+    await new DailyVideoProvider("cloud").startRecording("r");
+    expect(fetchMock.mock.calls[0][0]).toContain("/rooms/r/recordings/start");
   });
 });
