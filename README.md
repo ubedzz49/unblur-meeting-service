@@ -45,9 +45,14 @@ progress isn't cut off exactly at the scheduled slot end.
 
 ## Recording
 
-Not wired up in this version -- Recording & Moderation Service (a later version) will add
-`enable_recording` (and related config) to the `properties` object passed at room-creation time
-in `daily-provider.ts`. A comment marks where that goes.
+Only resolution (1:1) sessions are recorded.
+
+- **Daily:** recording starts from the `participant.joined` webhook.
+- **LiveKit:** with `LIVEKIT_RECORD_AUDIO=true`, every audio track published in a resolution room is
+  recorded on its own by LiveKit's Egress service, from the `track_published` webhook. Each file
+  goes to the bucket set in Egress's own config, at
+  `recordings/<room>/<start ms>-<user id>-<track sid>.ogg`. Recording Service deletes these after
+  the retention window, and AI Notes Service transcribes them. Video is never recorded.
 
 ## Local development
 

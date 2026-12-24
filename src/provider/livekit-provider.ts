@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { AccessToken, RoomServiceClient, WebhookReceiver } from "livekit-server-sdk";
+import {
+  AccessToken,
+  DirectFileOutput,
+  EgressClient,
+  RoomServiceClient,
+  TrackType,
+  WebhookReceiver,
+} from "livekit-server-sdk";
 import { AttendanceStore } from "../attendance/store.js";
+import { logger } from "../logger.js";
 import { CreateRoomInput, CreateRoomResult, VideoRoomProvider } from "./daily-provider.js";
 
 // Self-hosted LiveKit (open source, runs as one container, no account or card). The join URL
@@ -13,6 +21,8 @@ export interface LiveKitConfig {
   serverUrl: string;
   // where browsers reach it: an absolute ws(s):// URL, or a same-origin path like /livekit
   publicUrl: string;
+  // record each participant's audio in resolution rooms, through LiveKit's Egress service
+  recordAudio: boolean;
 }
 
 export function liveKitConfigFromEnv(env: NodeJS.ProcessEnv = process.env): LiveKitConfig {
@@ -25,6 +35,7 @@ export function liveKitConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Live
     apiSecret: LIVEKIT_API_SECRET,
     serverUrl: LIVEKIT_URL,
     publicUrl: LIVEKIT_PUBLIC_URL.replace(/\/+$/, ""),
+    recordAudio: env.LIVEKIT_RECORD_AUDIO === "true",
   };
 }
 
@@ -36,18 +47,51 @@ export interface RoomService {
   deleteRoom(name: string): Promise<void>;
 }
 
+// Only paid 1:1 sessions are recorded: they are the ones a poster can complain about, and the
+// ones AI notes are made for. Seminar and GD rooms are never recorded.
+const RECORDED_ROOM_PREFIX = "resolution-";
+
+// Where a participant's audio file goes in the recordings bucket. recording-service and
+// ai-notes-service both parse this layout, so keep the three in step:
+//   recordings/<room>/<start ms>-<identity>-<track sid>.ogg
+export function recordingPath(room: string, startedAtMs: number, identity: string, trackSid: string): string {
+  return `recordings/${room}/${startedAtMs}-${identity}-${trackSid}.ogg`;
+}
+
+export interface AudioRecorder {
+  // writes one audio track to the bucket set up in the Egress service's own config
+  recordTrack(room: string, trackSid: string, filepath: string): Promise<void>;
+}
+
+class EgressAudioRecorder implements AudioRecorder {
+  private readonly egress: EgressClient;
+
+  constructor(config: LiveKitConfig) {
+    this.egress = new EgressClient(config.serverUrl, config.apiKey, config.apiSecret);
+  }
+
+  async recordTrack(room: string, trackSid: string, filepath: string): Promise<void> {
+    // a track egress copies the Opus audio as it arrives, with no re-encoding, so it is cheap
+    // no manifest: the audio file's own name already says whose it is and when it started
+    await this.egress.startTrackEgress(room, new DirectFileOutput({ filepath, disableManifest: true }), trackSid);
+  }
+}
+
 export class LiveKitVideoProvider implements VideoRoomProvider {
   private readonly rooms: RoomService;
   private readonly webhooks: WebhookReceiver;
+  private readonly recorder: AudioRecorder;
 
   constructor(
     private readonly config: LiveKitConfig,
     private readonly attendance: AttendanceStore,
     rooms?: RoomService,
     private readonly now: () => number = () => Math.floor(Date.now() / 1000),
+    recorder?: AudioRecorder,
   ) {
     this.rooms = rooms ?? new RoomServiceClient(config.serverUrl, config.apiKey, config.apiSecret);
     this.webhooks = new WebhookReceiver(config.apiKey, config.apiSecret);
+    this.recorder = recorder ?? new EgressAudioRecorder(config);
   }
 
   async createRoom(input: CreateRoomInput): Promise<CreateRoomResult> {
@@ -86,7 +130,7 @@ export class LiveKitVideoProvider implements VideoRoomProvider {
   }
 
   async startRecording(): Promise<void> {
-    // recording a LiveKit room needs its separate Egress service, which this setup doesn't run
+    // LiveKit records per audio track instead, from the track_published webhook below
   }
 
   // Verifies a LiveKit webhook (signed with the API secret) and records joins and leaves.
@@ -99,5 +143,20 @@ export class LiveKitVideoProvider implements VideoRoomProvider {
     const at = event.createdAt ? Number(event.createdAt) : this.now();
     if (event.event === "participant_joined") await this.attendance.recordJoin(room, userId, at);
     if (event.event === "participant_left") await this.attendance.recordLeave(room, userId, at);
+    if (event.event === "track_published" && event.track?.type === TrackType.AUDIO && event.track.sid) {
+      await this.recordAudioTrack(room, userId, event.track.sid, at);
+    }
+  }
+
+  private async recordAudioTrack(room: string, identity: string, trackSid: string, at: number): Promise<void> {
+    if (!this.config.recordAudio || !room.startsWith(RECORDED_ROOM_PREFIX)) return;
+    const filepath = recordingPath(room, at * 1000, identity, trackSid);
+    try {
+      await this.recorder.recordTrack(room, trackSid, filepath);
+    } catch (err) {
+      // a recording that fails to start must never break the call itself; the session simply
+      // has no recording, the same as when Daily's recording fails to start
+      logger.warn({ err, room, trackSid }, "failed to start audio recording, ignoring");
+    }
   }
 }
