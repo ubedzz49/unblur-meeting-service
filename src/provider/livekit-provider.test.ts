@@ -5,12 +5,19 @@ import { InMemoryAttendanceStore } from "../attendance/store.js";
 import { LiveKitVideoProvider, liveKitConfigFromEnv } from "./livekit-provider.js";
 import { buildApp } from "../app.js";
 
-const CONFIG = { apiKey: "devkey", apiSecret: "a-test-secret-that-is-long-enough-1234", serverUrl: "http://livekit:7880", publicUrl: "/livekit" };
+const CONFIG = {
+  apiKey: "devkey",
+  apiSecret: "a-test-secret-that-is-long-enough-1234",
+  serverUrl: "http://livekit:7880",
+  publicUrl: "/livekit",
+  recordAudio: true,
+};
 
-function provider(now = 1_000) {
+function provider(now = 1_000, config = CONFIG) {
   const rooms = { createRoom: vi.fn().mockResolvedValue({}), deleteRoom: vi.fn().mockResolvedValue(undefined) };
   const attendance = new InMemoryAttendanceStore();
-  return { lk: new LiveKitVideoProvider(CONFIG, attendance, rooms, () => now), rooms, attendance };
+  const recorder = { recordTrack: vi.fn().mockResolvedValue(undefined) };
+  return { lk: new LiveKitVideoProvider(config, attendance, rooms, () => now, recorder), rooms, attendance, recorder };
 }
 
 async function signedWebhook(body: object) {
@@ -23,6 +30,12 @@ async function signedWebhook(body: object) {
 describe("liveKitConfigFromEnv", () => {
   it("needs all four settings", () => {
     expect(() => liveKitConfigFromEnv({ LIVEKIT_API_KEY: "k" })).toThrow("must all be set");
+  });
+
+  it("records audio only when LIVEKIT_RECORD_AUDIO is exactly true", () => {
+    const base = { LIVEKIT_API_KEY: "k", LIVEKIT_API_SECRET: "s", LIVEKIT_URL: "http://l", LIVEKIT_PUBLIC_URL: "/l" };
+    expect(liveKitConfigFromEnv(base).recordAudio).toBe(false);
+    expect(liveKitConfigFromEnv({ ...base, LIVEKIT_RECORD_AUDIO: "true" }).recordAudio).toBe(true);
   });
 
   it("trims a trailing slash off the public URL", () => {
@@ -101,6 +114,56 @@ describe("LiveKitVideoProvider", () => {
     // 300 s for the first stint, plus 500 s since rejoining at 500 (now is 1000)
     expect(await lk.getAttendedSeconds("resolution-abc", "user-1")).toBe(800);
     expect(await lk.getAttendedSeconds("resolution-abc", "someone-else")).toBe(0);
+  });
+
+  it("records each published audio track of a resolution room to its own file", async () => {
+    const { lk, recorder } = provider();
+    const { raw, authorization } = await signedWebhook({
+      event: "track_published",
+      room: { name: "resolution-abc" },
+      participant: { identity: "user-1" },
+      track: { sid: "TR_audio1", type: "AUDIO" },
+      createdAt: 700,
+    });
+    await lk.handleWebhook(raw, authorization);
+
+    expect(recorder.recordTrack).toHaveBeenCalledWith(
+      "resolution-abc",
+      "TR_audio1",
+      "recordings/resolution-abc/700000-user-1-TR_audio1.ogg",
+    );
+  });
+
+  it("never records video tracks, seminar or GD rooms, or anything when recording is off", async () => {
+    const cases = [
+      { config: CONFIG, room: "resolution-abc", type: "VIDEO" },
+      { config: CONFIG, room: "seminar-abc", type: "AUDIO" },
+      { config: CONFIG, room: "gd-abc", type: "AUDIO" },
+      { config: { ...CONFIG, recordAudio: false }, room: "resolution-abc", type: "AUDIO" },
+    ];
+    for (const c of cases) {
+      const { lk, recorder } = provider(1_000, c.config);
+      const { raw, authorization } = await signedWebhook({
+        event: "track_published",
+        room: { name: c.room },
+        participant: { identity: "user-1" },
+        track: { sid: "TR_1", type: c.type },
+      });
+      await lk.handleWebhook(raw, authorization);
+      expect(recorder.recordTrack).not.toHaveBeenCalled();
+    }
+  });
+
+  it("keeps the call going when the recorder fails", async () => {
+    const { lk, recorder } = provider();
+    recorder.recordTrack.mockRejectedValue(new Error("no egress worker available"));
+    const { raw, authorization } = await signedWebhook({
+      event: "track_published",
+      room: { name: "resolution-abc" },
+      participant: { identity: "user-1" },
+      track: { sid: "TR_1", type: "AUDIO" },
+    });
+    await expect(lk.handleWebhook(raw, authorization)).resolves.toBeUndefined();
   });
 
   it("rejects a webhook whose body doesn't match its signature", async () => {
