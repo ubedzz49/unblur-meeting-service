@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { AccessToken, RoomServiceClient, WebhookReceiver } from "livekit-server-sdk";
 import { AttendanceStore } from "../attendance/store.js";
 import { CreateRoomInput, CreateRoomResult, VideoRoomProvider } from "./daily-provider.js";
@@ -52,7 +53,12 @@ export class LiveKitVideoProvider implements VideoRoomProvider {
   async createRoom(input: CreateRoomInput): Promise<CreateRoomResult> {
     await this.rooms.createRoom({ name: input.name, emptyTimeout: EMPTY_ROOM_TIMEOUT_SECONDS });
     const params = new URLSearchParams({ provider: "livekit", room: input.name });
-    return { providerRoomId: input.name, joinUrl: `${this.config.publicUrl}?${params.toString()}` };
+    const baseUrl = `${this.config.publicUrl}?${params.toString()}`;
+    // Daily's plain room link lets anyone with it join anonymously; LiveKit needs a token for
+    // every participant, so the shared link carries a guest token. mintJoinToken swaps in a
+    // per-user one where attendance has to be attributed.
+    const joinUrl = await this.mintJoinToken(input.name, baseUrl, `guest-${randomUUID().slice(0, 8)}`, input.expiresAt);
+    return { providerRoomId: input.name, joinUrl };
   }
 
   async endRoom(providerRoomId: string): Promise<void> {
