@@ -3,6 +3,10 @@ import Fastify, { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyReque
 import { FakeVideoProvider, VideoRoomProvider } from "./provider/daily-provider.js";
 import { logger } from "./logger.js";
 
+interface LiveKitWebhookHandler {
+  handleWebhook(rawBody: string, authorization: string | undefined): Promise<void>;
+}
+
 declare module "fastify" {
   interface FastifyRequest {
     rawBody?: string;
@@ -28,6 +32,7 @@ export function buildApp(
   internalServiceToken: string | undefined = process.env.INTERNAL_SERVICE_TOKEN,
   dailyWebhookSecret: string | undefined = process.env.DAILY_WEBHOOK_SECRET,
 ): FastifyInstance {
+  const liveKitWebhooks = "handleWebhook" in videoRoomProvider ? (videoRoomProvider as LiveKitWebhookHandler) : null;
   const app = Fastify(
     process.env.NODE_ENV === "test"
       ? { logger: false }
@@ -182,6 +187,27 @@ export function buildApp(
       return reply.send({ providerRoomId: request.params.id, userId, attendedSeconds });
     },
   );
+
+  // LiveKit posts its webhooks as application/webhook+json; keep the raw text for the signature check
+  app.addContentTypeParser("application/webhook+json", { parseAs: "string" }, (request, body, done) => {
+    request.rawBody = body as string;
+    done(null, {});
+  });
+
+  // LiveKit's participant_joined / participant_left events, signed with the API secret. They are
+  // the only record of who attended a call on a self-hosted LiveKit server.
+  app.post("/webhooks/livekit", async (request, reply) => {
+    if (!liveKitWebhooks) {
+      return reply.code(404).send({ error: "livekit is not the configured video provider" });
+    }
+    try {
+      await liveKitWebhooks.handleWebhook(request.rawBody ?? "", request.headers.authorization);
+    } catch (err) {
+      request.log.warn({ err }, "rejected livekit webhook");
+      return reply.code(401).send({ error: "invalid webhook" });
+    }
+    return reply.code(200).send({ ok: true });
+  });
 
   // Daily calls this the moment a participant joins a room -- enable_recording on room creation
   // only makes recording *available* (a manual button in Daily's UI), it doesn't auto-start it,
