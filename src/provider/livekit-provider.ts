@@ -73,7 +73,8 @@ export class LiveKitVideoProvider implements VideoRoomProvider {
   async mintJoinToken(providerRoomId: string, baseJoinUrl: string, userId: string, expiresAt: Date): Promise<string> {
     const ttlSeconds = Math.max(60, Math.floor(expiresAt.getTime() / 1000) - this.now());
     const token = new AccessToken(this.config.apiKey, this.config.apiSecret, { identity: userId, ttl: ttlSeconds });
-    token.addGrant({ roomJoin: true, room: providerRoomId, canPublish: true, canSubscribe: true });
+    // canUpdateOwnMetadata lets the web app replace the id with the user's display name
+    token.addGrant({ roomJoin: true, room: providerRoomId, canPublish: true, canSubscribe: true, canUpdateOwnMetadata: true });
     const url = new URL(baseJoinUrl, "http://placeholder.invalid");
     url.searchParams.set("token", await token.toJwt());
     // keep a relative base relative: only the path and query go back out

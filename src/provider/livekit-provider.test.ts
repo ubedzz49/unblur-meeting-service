@@ -75,7 +75,7 @@ describe("LiveKitVideoProvider", () => {
     expect(url.startsWith("/livekit?provider=livekit&room=resolution-abc&token=")).toBe(true);
     const claims = await new TokenVerifier(CONFIG.apiKey, CONFIG.apiSecret).verify(new URL(url, "http://x").searchParams.get("token")!);
     expect(claims.sub).toBe("user-1");
-    expect(claims.video).toMatchObject({ roomJoin: true, room: "resolution-abc" });
+    expect(claims.video).toMatchObject({ roomJoin: true, room: "resolution-abc", canUpdateOwnMetadata: true });
   });
 
   it("treats deleting a room LiveKit already closed as done", async () => {
